@@ -9,7 +9,7 @@ import json, os, time, urllib.request
 import numpy as np
 
 SITE = os.environ.get("SITE", "")
-VERSIE = 2          # verhoog dit als je parameters wijzigt: dan bouwt hij opnieuw
+VERSIE = 3          # verhoog dit als je parameters wijzigt: dan bouwt hij opnieuw
 LEEG = -32768
 
 # naam: (noord, zuid, west, oost, om de hoeveel punten van 0,25 graad)
@@ -51,15 +51,50 @@ def int16(waarden):
 
 
 def lees(c, basis, stappen, code, vlak):
-    """Downloadt een parameter en geeft {gebied: DataArray} terug."""
+    """Downloadt een parameter en geeft {gebied: DataArray} terug.
+
+    ECMWF kan een parameter over meerdere namen verdelen (windstoten: 10fg3
+    en 10fg). Daarom voegen we alle stukken samen op tijdstap. Een tijdstap
+    die ontbreekt blijft leeg.
+    """
+    import cfgrib
     import xarray as xr
     doel = f"{code}{vlak or ''}.grib2"
     extra = dict(levtype="pl", levelist=vlak) if vlak else {}
     c.retrieve(**basis, step=stappen, param=code, target=doel, **extra)
-    with xr.open_dataset(doel, engine="cfgrib", backend_kwargs={"indexpath": ""}) as ds:
-        da = ds[list(ds.data_vars)[0]]
-        uit = {g: gebied(da, g).load() for g in GEBIEDEN}
+
+    uit, gevonden, eenheid = {}, set(), ""
+    for ds in cfgrib.open_datasets(doel, backend_kwargs={"indexpath": ""}):
+        for var in ds.data_vars:
+            da = ds[var]
+            if "step" not in da.dims:
+                da = da.expand_dims("step")
+            uren = np.atleast_1d(da.step.values) / np.timedelta64(1, "h")
+            eenheid = da.attrs.get("GRIB_units", eenheid)
+            for g in GEBIEDEN:
+                deel = gebied(da, g).transpose("step", "latitude", "longitude")
+                waarden = deel.values
+                if g not in uit:
+                    uit[g] = xr.DataArray(
+                        np.full((len(stappen),) + waarden.shape[1:], np.nan, "float32"),
+                        dims=("step", "latitude", "longitude"),
+                        coords=dict(latitude=deel.latitude.values,
+                                    longitude=deel.longitude.values))
+                for j, uur in enumerate(uren):
+                    s = int(round(float(uur)))
+                    if s in stappen:
+                        uit[g].values[stappen.index(s)] = waarden[j]
+                        gevonden.add(s)
+        ds.close()
     os.remove(doel)   # schijfruimte vrijhouden
+
+    if not gevonden:
+        raise ValueError(f"{code}: geen gegevens gevonden")
+    mist = [s for s in stappen if s not in gevonden]
+    if mist:
+        print(f"Let op: {code} mist {len(mist)} tijdstappen:", mist, flush=True)
+    for da in uit.values():
+        da.attrs["GRIB_units"] = eenheid
     return uit
 
 
@@ -119,6 +154,8 @@ def haal(c):
     # 1. drukkaart, zoals voorheen (mislukt dit, dan de volgende bron)
     msl = lees(c, basis, stappen, "msl", None)["groot"]
     gh = lees(c, basis, stappen, "gh", 500)["groot"]
+    if np.isnan(msl.values).any() or np.isnan(gh.values).any():
+        raise ValueError("drukkaart is niet compleet")
     for i, s in enumerate(stappen):
         with open(f"site/{s:03d}.bin", "wb") as f:
             f.write(int16(msl.values[i] / 10) + int16(gh.values[i]))
