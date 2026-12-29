@@ -10,7 +10,7 @@ import numpy as np
 from concurrent.futures import ThreadPoolExecutor
 
 SITE = os.environ.get("SITE", "")
-VERSIE = 3          # verhoog dit als je parameters wijzigt: dan bouwt hij opnieuw
+VERSIE = 4          # verhoog dit als je parameters wijzigt: dan bouwt hij opnieuw
 LEEG = -32768
 
 # naam: (noord, zuid, west, oost, om de hoeveel punten van 0,25 graad)
@@ -165,6 +165,47 @@ def vul_aan(oud, naam, stappen, klaar):
     return alle, alle_runs
 
 
+# polair- en vortexkaart: heel rond, 90 t/m 10 graden N (om de 5), lengte om de 15
+P_LAT = list(range(90, 9, -5))
+P_LON = list(range(0, 360, 15))
+P_VELDEN = [("msl", None), ("gh", 500), ("gh", 100), ("gh", 50)]
+
+
+def schrijf_pool(velden, stappen):
+    """velden: {(code, vlak, stap): raster}. Geeft de stappen die compleet zijn."""
+    os.makedirs("site/pool", exist_ok=True)
+    klaar = []
+    for s in stappen:
+        if all((c, v, s) in velden for c, v in P_VELDEN):
+            delen = [velden[(c, v, s)] / (10 if c == "msl" else 1) for c, v in P_VELDEN]
+            with open(f"site/pool/{s:03d}.bin", "wb") as f:
+                f.write(b"".join(int16(d) for d in delen))
+            klaar.append(s)
+    return klaar
+
+
+def pool(c, basis, stappen):
+    import cfgrib
+    wil = [s for s in stappen if s % 12 == 0 and s <= 240]
+    velden = {}
+    for code, vlak in P_VELDEN:
+        extra = dict(levtype="pl", levelist=vlak) if vlak else {}
+        c.retrieve(**basis, step=wil, param=code, target="pool.grib2", **extra)
+        for ds in cfgrib.open_datasets("pool.grib2", backend_kwargs={"indexpath": ""}):
+            for var in ds.data_vars:
+                da = ds[var]
+                if "step" not in da.dims:
+                    da = da.expand_dims("step")
+                da = da.assign_coords(longitude=da.longitude % 360).sortby("longitude")
+                da = da.sel(latitude=P_LAT, longitude=P_LON, method="nearest")
+                da = da.transpose("step", "latitude", "longitude")
+                for j, uur in enumerate(da.step.values / np.timedelta64(1, "h")):
+                    velden[(code, vlak, int(round(float(uur))))] = da.values[j]
+            ds.close()
+        os.remove("pool.grib2")
+    return schrijf_pool(velden, wil)
+
+
 def main():
     """Probeert de bronnen om de beurt, zodat een storing bij een ervan niet ophoudt."""
     from ecmwf.opendata import Client
@@ -268,6 +309,10 @@ def haal(c):
         alle_stappen, runs = vul_aan(vorig, naam, stappen, klaar)
     info = dict(run=naam, binnen=binnen, eerste=eerste or binnen, versie=VERSIE, stappen=alle_stappen, runs=runs, nieuw=len(stappen),
                 **gebieden["groot"], gebieden=gebieden, parameters=klaar)
+    try:
+        info["pool"] = dict(stappen=pool(c, basis, stappen))
+    except Exception as ex:
+        print("Polair/vortex overgeslagen:", ex, flush=True)
     with open("site/index.json", "w") as f:
         json.dump(info, f, ensure_ascii=False)
     with open("site/index.html", "w", encoding="utf-8") as f:
