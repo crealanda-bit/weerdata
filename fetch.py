@@ -16,10 +16,21 @@ def gebied(da):
     da = da.sel(latitude=slice(NOORD, ZUID), longitude=slice(WEST, OOST))
     return da.isel(latitude=slice(0, None, 4), longitude=slice(0, None, 4))
 
+BRONNEN = ("google", "azure", "ecmwf", "aws")
+
 def main():
-    import xarray as xr
+    """Probeert de bronnen om de beurt, zodat een storing bij een ervan niet ophoudt."""
     from ecmwf.opendata import Client
-    c = Client(source="aws")
+    for bron in BRONNEN:
+        try:
+            print("Bron:", bron, flush=True)
+            return haal(Client(source=bron, maximum_retries=3, retry_after=15))
+        except Exception as e:
+            print("Mislukt bij", bron, "-", e, flush=True)
+    raise SystemExit("Geen enkele bron werkte")
+
+def haal(c):
+    import xarray as xr
 
     # nieuwste run waarvan ook de laatste stap er al is
     run = c.latest(type="fc", step=144, param="msl")
