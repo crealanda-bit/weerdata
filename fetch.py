@@ -5,8 +5,9 @@
 # site/index.json                run, tijdstappen, gebieden en parameters
 #
 # Waarde in de browser = getal / schaal. -32768 betekent: geen waarde.
-import json, os, time, urllib.request
+import calendar, json, os, time, urllib.request
 import numpy as np
+from concurrent.futures import ThreadPoolExecutor
 
 SITE = os.environ.get("SITE", "")
 VERSIE = 3          # verhoog dit als je parameters wijzigt: dan bouwt hij opnieuw
@@ -118,6 +119,52 @@ def reken(soort, velden, eenheid_bron):
     return a
 
 
+def vul_aan(oud, naam, stappen, klaar):
+    """Stappen die nog niet binnen zijn komen uit de vorige run (van de eigen site)."""
+    def tijd(r):
+        return calendar.timegm(time.strptime(r[:13], "%Y-%m-%dT%H"))
+
+    def haal(pad):
+        url = f"{SITE}/{pad}?v={oud['binnen']}"
+        return urllib.request.urlopen(url, timeout=30).read()
+
+    verschil = (tijd(naam) - tijd(oud["run"])) // 3600
+    runs = oud.get("runs") or [oud["run"]] * len(oud["stappen"])
+    kandidaten = [(h - verschil, h, r) for h, r in zip(oud["stappen"], runs)
+                  if h - verschil > stappen[-1]]
+
+    def paden(h):
+        return [f"{h:03d}.bin"] + [f"d/{g}/{p}/{h:03d}.bin"
+                                   for g in GEBIEDEN for p in klaar]
+
+    def download(k):
+        try:
+            return k, [haal(p) for p in paden(k[1])]
+        except Exception:
+            return k, None
+
+    alle, alle_runs, vorige = list(stappen), [naam] * len(stappen), stappen[-1]
+    with ThreadPoolExecutor(8) as pool:
+        for (nieuw, was, r), inhoud in pool.map(download, kandidaten):
+            if inhoud is None:
+                continue
+            i = oud["stappen"].index(was)
+            oude_duur = was - oud["stappen"][i - 1] if i else nieuw - vorige
+            for pad, data in zip(paden(nieuw), inhoud):
+                if "/neerslag/" in pad or "/sneeuw/" in pad:
+                    # hoeveelheid aanpassen aan de lengte van de tijdstap
+                    w = np.frombuffer(data, "<i2").astype("float32")
+                    w[w == -32768] = np.nan
+                    data = int16(w * (nieuw - vorige) / oude_duur)
+                os.makedirs(os.path.dirname("site/" + pad), exist_ok=True)
+                with open("site/" + pad, "wb") as f:
+                    f.write(data)
+            alle.append(nieuw)
+            alle_runs.append(r)
+            vorige = nieuw
+    return alle, alle_runs
+
+
 def main():
     """Probeert de bronnen om de beurt, zodat een storing bij een ervan niet ophoudt."""
     from ecmwf.opendata import Client
@@ -131,17 +178,38 @@ def main():
 
 
 def haal(c):
-    # nieuwste run waarvan ook de laatste stap er al is
-    run = c.latest(type="fc", step=144, param="msl")
+    # nieuwste run waarvan de eerste stappen er al zijn
+    run = c.latest(type="fc", step=6, param="msl")
     naam = run.strftime("%Y-%m-%dT%H:00Z")
-    stappen = list(range(0, 145, 3))
-    if run.hour in (0, 12) and c.latest(type="fc", step=240, param="msl") == run:
-        stappen += list(range(150, 241, 6))
+    alle = list(range(0, 145, 3))
+    if run.hour in (0, 12):
+        alle += list(range(150, 361, 6))
+
+    def is_er(s):
+        try:
+            return c.latest(type="fc", step=s, param="msl") == run
+        except ValueError:
+            return False
+
+    # zoek de laatste stap die al online staat (stap 6 is er zeker)
+    laag, hoog = alle.index(6), len(alle) - 1
+    while laag < hoog:
+        mid = (laag + hoog + 1) // 2
+        if is_er(alle[mid]):
+            laag = mid
+        else:
+            hoog = mid - 1
+    stappen = alle[:laag + 1]
+    eerste, vorig = None, None
 
     try:
         url = f"{SITE}/index.json?t={int(time.time())}"
         oud = json.load(urllib.request.urlopen(url, timeout=20))
-        if (oud["run"] == naam and len(oud["stappen"]) >= len(stappen)
+        if oud.get("versie") == VERSIE:
+            vorig = oud
+        if oud["run"] == naam:
+            eerste = oud.get("eerste", oud.get("binnen"))
+        if (oud["run"] == naam and oud.get("nieuw", len(oud["stappen"])) >= len(stappen)
                 and oud.get("versie") == VERSIE):
             print("Geen nieuwe run:", naam)
             return False
@@ -195,7 +263,10 @@ def haal(c):
         gebieden["benelux"] = raster(next(iter(cache.values()))["benelux"])
 
     binnen = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime())
-    info = dict(run=naam, binnen=binnen, versie=VERSIE, stappen=stappen,
+    alle_stappen, runs = list(stappen), [naam] * len(stappen)
+    if vorig:
+        alle_stappen, runs = vul_aan(vorig, naam, stappen, klaar)
+    info = dict(run=naam, binnen=binnen, eerste=eerste or binnen, versie=VERSIE, stappen=alle_stappen, runs=runs, nieuw=len(stappen),
                 **gebieden["groot"], gebieden=gebieden, parameters=klaar)
     with open("site/index.json", "w") as f:
         json.dump(info, f, ensure_ascii=False)
