@@ -207,9 +207,25 @@ def pool(c, basis, stappen):
 
 
 def main():
-    """Probeert de bronnen om de beurt, zodat een storing bij een ervan niet ophoudt."""
+    """Vraagt elke bron naar zijn nieuwste run en begint bij de nieuwste.
+
+    De kopieën (google, azure, aws) kunnen achterlopen op ECMWF zelf.
+    Daarom niet zomaar de eerste bron nemen die werkt.
+    """
     from ecmwf.opendata import Client
+    gevonden = []
     for bron in BRONNEN:
+        try:
+            c = Client(source=bron, maximum_retries=1, retry_after=5)
+            run = c.latest(type="fc", step=6, param="msl")
+            print(bron, "heeft run", run, flush=True)
+            gevonden.append((run, bron))
+        except Exception as e:
+            print("Geen antwoord van", bron, "-", e, flush=True)
+
+    # nieuwste eerst; bij gelijke run blijft de volgorde van BRONNEN
+    gevonden.sort(key=lambda x: x[0], reverse=True)
+    for run, bron in gevonden:
         try:
             print("Bron:", bron, flush=True)
             return haal(Client(source=bron, maximum_retries=3, retry_after=15))
@@ -248,6 +264,10 @@ def haal(c):
         oud = json.load(urllib.request.urlopen(url, timeout=20))
         if oud.get("versie") == VERSIE:
             vorig = oud
+        # nooit terug naar een oudere run dan die al op de site staat
+        if oud.get("versie") == VERSIE and oud["run"] > naam:
+            print("Site heeft al een nieuwere run:", oud["run"])
+            return False
         if oud["run"] == naam:
             eerste = oud.get("eerste", oud.get("binnen"))
         if (oud["run"] == naam and oud.get("nieuw", len(oud["stappen"])) >= len(stappen)
